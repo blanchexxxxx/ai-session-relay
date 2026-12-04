@@ -203,6 +203,9 @@ def _classify_engine_error(*values):
         return "auth_required"
     if any(marker in text for marker in (
         "rate_limit", "rate limit", "usage limit", "quota exceeded", "five_hour",
+        # Observed subscription-wall wording: "You've hit your session limit · resets
+        # 5:20pm" -- none of the markers above match it (only error=rate_limit does).
+        "session limit", "weekly limit", "hit your limit",
     )):
         return "rate_limited"
     if any(marker in text for marker in (
