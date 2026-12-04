@@ -176,7 +176,7 @@ curl http://127.0.0.1:8900/health
 systemctl --user status ai-session-relay.service
 ```
 
-`/health` 里的 `claude_cli` / `codex_cli` 表示命令是否找得到，不代表账号额度一定可用。真正的登录、权限或额度错误会出现在 `/chat_stream` 最后一条 `done.error` 和服务日志里。
+`/health` 里的 `claude_cli` / `codex_cli` 表示命令是否找得到，不代表账号额度一定可用。真正的登录、权限或额度错误会出现在 `/chat_stream` 最后一条 `done.error` 和服务日志里。空回复的 `done` 还会带稳定的 `error_code`（如 `rate_limited` / `auth_required`）和 `error_detail`：后者是 provider / CLI 给的真实原文（额度提示、401 文案、退出码与 stderr 尾部等），Claude 路径在出进程前已做脱敏（token、API key、带凭据的 URL、Authorization 头会被替换成 `[REDACTED]`，登录操作指引会被去掉）并截到约 300 字；Codex 路径的 `error_detail` 只截长不脱敏，展示给用户前请自行过滤。客户端可以直接把它显示出来，不必只显示一句「引擎异常」。
 
 ## 中文：让手机连到你的 AI
 

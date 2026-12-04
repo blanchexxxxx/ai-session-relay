@@ -66,6 +66,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import datetime
@@ -214,6 +215,114 @@ def _classify_engine_error(*values):
     )):
         return "model_unavailable"
     return None
+
+
+# -- real error detail ---------------------------------------------------------
+# The stable ``error_code`` says which class of failure happened; ``error_detail``
+# carries the provider/CLI's own text (quota notice, 401 wording, stderr tail, which
+# timeout fired) so a client can show the real reason instead of a generic engine
+# fault.  Raw text may contain credential shapes, so every detail passes through
+# ``_sanitize_error_detail`` before it leaves the process: tokens, keys, credentialed
+# URLs, auth headers and login instructions are removed, whitespace is collapsed and
+# the result is capped.  Fail closed: if sanitizing raises, the detail is dropped.
+_ERROR_DETAIL_MAX = 300
+_ERROR_DETAIL_SCAN_MAX = 20000
+_REDACTED = "[REDACTED]"
+_ERROR_DETAIL_RULES = (
+    # ANSI escape sequences (CLI stderr is often coloured)
+    (re.compile(r"\x1b\[[0-9;?]*[A-Za-z]"), " "),
+    # Telegram Bot API URL: /bot<id>:<secret>/method (HTTP client errors carry the URL)
+    (re.compile(r"(?i)/bot\d+:[A-Za-z0-9_-]+"), "/bot" + _REDACTED),
+    # bare Telegram bot token
+    (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}"), _REDACTED),
+    # database / queue DSN: drop the whole connection string
+    (re.compile(r"(?i)\b(postgres(?:ql)?|mysql|mariadb|rediss?|mongodb(?:\+srv)?|amqps?)"
+                r"(?:\+[a-z0-9]+)?://[^\s'\"<>]+"), r"\1://" + _REDACTED),
+    # user:password@ embedded in any URL
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@:'\"]+:[^\s/@'\"]+@"),
+     r"\1" + _REDACTED + "@"),
+    # auth-ish HTTP headers: drop the whole value
+    (re.compile(r"(?i)\b((?:proxy-)?authorization|x-api-key|api-key|cookie|set-cookie)"
+                r"(['\"]?\s*[:=]\s*['\"]?)[^\r\n'\"]+"), r"\1\2" + _REDACTED),
+    # token following Bearer / Basic
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 " + _REDACTED),
+    # well-known API key prefixes
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{8,}"), _REDACTED),
+    (re.compile(r"\b(?:github_pat_|gh[pousr]_|xox[abprs]-|AIza|ya29\.)[A-Za-z0-9_\-.]{10,}"),
+     _REDACTED),
+    # JWT
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)?"), _REDACTED),
+    # name=value / "name": "value" shaped secrets
+    (re.compile(r"(?i)\b([a-z0-9_\-]*(?:api[_-]?key|token|password|passwd|secret|credential|"
+                r"private[_-]?key|signature))(['\"]?\s*[:=]\s*['\"]?)[^\s'\",;&}]+"),
+     r"\1\2" + _REDACTED),
+    # last resort: 40+ char opaque runs (a 36-char UUID is unaffected)
+    (re.compile(r"\b[A-Za-z0-9_\-]{40,}\b"), _REDACTED),
+    # login instructions are never surfaced (the code already says auth is required)
+    (re.compile(r"(?i)(?:please\s+)?run\s+[`'\"]?(?:claude\s+)?(?:auth\s+)?/?login[`'\"]?"
+                r"(?:\s+to\s+[a-z -]+)?\.?"), " "),
+    (re.compile(r"(?i)re-?authenticate\s+to\s+continue\.?"), " "),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_./])/login\b"), " "),
+    # remaining control characters
+    (re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"), " "),
+)
+_ERROR_DETAIL_TRAILING_SEP = re.compile(r"(?:\s*[·:：,，;；|]\s*)+$")
+
+
+def _sanitize_error_detail(*values, limit=_ERROR_DETAIL_MAX):
+    """Join raw error fragments into one displayable detail: redact, collapse, cap.
+
+    ``values`` may be str / exceptions / anything (``str()`` is applied); ``None``,
+    blanks and repeated fragments are skipped.  Returns ``""`` if anything raises.
+    """
+    try:
+        seen = []
+        for value in values:
+            if value is None:
+                continue
+            piece = str(value).strip()
+            if piece and piece not in seen:
+                seen.append(piece)
+        if not seen:
+            return ""
+        text = " · ".join(seen)[:_ERROR_DETAIL_SCAN_MAX]
+        for pattern, repl in _ERROR_DETAIL_RULES:
+            text = pattern.sub(repl, text)
+        text = " ".join(text.split())
+        text = _ERROR_DETAIL_TRAILING_SEP.sub("", text).strip()
+        if len(text) > limit:
+            text = text[:limit].rstrip() + "…"
+        return text
+    except Exception:  # noqa: BLE001 - fail closed
+        return ""
+
+
+def _exception_detail(exc):
+    """Exception -> sanitized ``ClassName: message`` (class name only if no message)."""
+    try:
+        name = type(exc).__name__
+        message = str(exc).strip()
+        return _sanitize_error_detail(f"{name}: {message}" if message else name)
+    except Exception:  # noqa: BLE001 - fail closed
+        return ""
+
+
+def _rate_limit_event_detail(e):
+    """Exhausted ``rate_limit_event`` -> one readable line (status / window / reset)."""
+    try:
+        info = e.get("rate_limit_info") or e
+        if not isinstance(info, dict):
+            return ""
+        bits = ["rate_limit_event"]
+        for key in ("status", "rateLimitType", "overageStatus"):
+            if info.get(key) not in (None, ""):
+                bits.append(f"{key}={info[key]}")
+        resets = info.get("resetsAt")
+        if isinstance(resets, (int, float)) and resets > 0:
+            bits.append("resets " + time.strftime("%m-%d %H:%M", time.localtime(resets)))
+        return _sanitize_error_detail(" ".join(bits))
+    except Exception:  # noqa: BLE001 - fail closed
+        return ""
 
 
 _POLICY_STOP_REASONS = {"refusal", "content_filter", "content-filter"}
@@ -945,7 +1054,9 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
     pending_steps = []          # 当前 tool 块的 step
     rate_limited = False        # 见 rate_limit_event(额度信号 · 观测用)
     saw_synthetic = False       # 见 <synthetic> 占位残片(额度压力空退信号 · 观测用)
-    engine_error_code = None    # provider/CLI explicit failure; raw text stays private
+    engine_error_code = None    # provider/CLI explicit failure -> stable public code
+    engine_error_detail = None  # the same failure's real text (already sanitized)
+    stop_kind = None            # why the loop stopped without a result event
     policy_category = None      # structured refusal category (safe metadata only)
     cc_thinking_full = ""       # 本轮 CC 思考链明文(summarized 走 live;omitted 在 result 后读 transcript)
     cc_thinking_live = []       # 2026-06-25 · live thinking_delta 明文累积(summarized 模型如 opus-4.6 /
@@ -1001,6 +1112,7 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
             "rate_limited": rate_limited,
             "saw_synthetic": saw_synthetic,
             "error_code": engine_error_code,
+            "error_detail": engine_error_detail,
             "policy_category": policy_category,
             "interrupted": interrupted,
         }
@@ -1018,6 +1130,7 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
                     "(interrupted, carrying %d chars · 防思考链脱缰孤儿烧额度)",
                     _TURN_DEADLINE, len(final_text or ""),
                 )
+                stop_kind = f"turn exceeded the {_TURN_DEADLINE:g}s deadline and was cut off"
                 break
             try:
                 # readline 超时压到 min(静默闸, 剩余总预算):既保留单次静默检测 · 又不会一次 readline
@@ -1032,8 +1145,13 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
                     "cc_headless: readline timeout (≤%ss) → break (interrupted, carrying %d chars)",
                     _PROC_TIMEOUT, len(final_text or ""),
                 )
+                stop_kind = stop_kind or (
+                    f"CLI produced no output for {min(_PROC_TIMEOUT, max(_remaining, 0)):g}s"
+                    " (readline timeout)"
+                )
                 break
             if not raw:
+                stop_kind = stop_kind or "CLI exited without a result event (EOF)"
                 break  # EOF
             line = raw.decode("utf-8", "replace").strip()
             if not line:
@@ -1066,6 +1184,7 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
                 # → 后端误报「额度用满了」(假额度)。allowed/缺字段一律不置(宁漏不错)。
                 if _rate_limit_event_exhausted(e):
                     rate_limited = True
+                    engine_error_detail = engine_error_detail or _rate_limit_event_detail(e)
                 continue
 
             if t == "stream_event":
@@ -1192,10 +1311,21 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
                               (e.get("result") or final_text or "").strip())
                 if e.get("is_error") or str(e.get("subtype") or "").startswith("error"):
                     if not policy_category:
+                        # When this cannot be classified, keep the specific code an earlier
+                        # assistant/synthetic event already set (e.g. rate_limited) instead
+                        # of overwriting it with the generic engine_error.
                         engine_error_code = (
                             _classify_engine_error(e.get("subtype"), e.get("error"), e.get("result"))
-                            or "engine_error"
+                            or engine_error_code or "engine_error"
                         )
+                        _res_detail = _sanitize_error_detail(e.get("error"), e.get("result"))
+                        if _res_detail and _res_detail not in (engine_error_detail or ""):
+                            engine_error_detail = _sanitize_error_detail(
+                                engine_error_detail, _res_detail)
+                        elif not engine_error_detail:
+                            engine_error_detail = _sanitize_error_detail(
+                                f"result subtype={e.get('subtype')}" if e.get("subtype") else None,
+                            ) or None
                         if engine_error_code == "policy_blocked":
                             policy_category = "policy"
                             if not emitted_any:
@@ -1316,6 +1446,13 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
                 )
                 if _classified or e.get("error"):
                     engine_error_code = _classified or "engine_error"
+                # Text on the synthetic/error channel is the provider's own reason (for
+                # example a session-limit notice); keep it as the detail.  Ordinary
+                # assistant prose never becomes a detail.
+                if _synthetic or e.get("error"):
+                    engine_error_detail = _sanitize_error_detail(
+                        e.get("error"), *_texts,
+                    ) or engine_error_detail
                 continue
 
         # 循环正常退出(timeout-break / EOF-without-result)而 result 分支没跑到 →
@@ -1334,6 +1471,13 @@ async def _stream_one_spawn(args, sid, cur_user_text=None):
             # (软超时本就已等 _PROC_TIMEOUT · +2s 可忽略)。gate 在零正文上:出过字 ≠ flag rot。
             if not att["full"]:
                 stderr_txt = await _drain_stderr(proc)
+                # Real cause: provider text first, then how it stopped / exit code / stderr tail.
+                _rc = proc.returncode
+                att["error_detail"] = _sanitize_error_detail(
+                    engine_error_detail, stop_kind,
+                    f"exit={_rc}" if _rc not in (None, 0) else None,
+                    ("stderr: " + stderr_txt.strip()[-400:]) if stderr_txt.strip() else None,
+                ) or None
                 if stderr_txt.strip():
                     logger.warning(
                         "cc_headless spawn no-result · stderr: %s",
@@ -1455,7 +1599,8 @@ def _build_done_ev(full, parts, cc_thinking_full, think_secs,
                    rate_limited=False, saw_synthetic=False, interrupted=False,
                    cc_turn_tokens=None, cc_turn_usage=None,
                    activities=None, visible_events=None, empty_reason=None, error_code=None,
-                   policy_category=None, policy_session_recovered=False):
+                   policy_category=None, policy_session_recovered=False,
+                   error_detail=None):
     """把一次 CC attempt 组装成对外 `done`;不输出 Codex/旧通用 usage/thinking 键。"""
     done_ev = {
         "done": True,
@@ -1473,6 +1618,12 @@ def _build_done_ev(full, parts, cc_thinking_full, think_secs,
         done_ev["error_code"] = error_code
     if error_code == "policy_blocked" and policy_category:
         done_ev["policy_category"] = policy_category
+    # Real error text: only on empty turns, sanitized once more on the way out
+    # (idempotent).  The key is present only when there is something to show.
+    if error_detail and not done_ev["full"]:
+        _detail = _sanitize_error_detail(error_detail)
+        if _detail:
+            done_ev["error_detail"] = _detail
     if policy_session_recovered:
         done_ev["policy_session_recovered"] = True
     # 只接受 Claude thinking_delta / transcript thinking 汇成的 CC 专属全文。
@@ -1734,6 +1885,7 @@ async def stream_headless(text, resume_sid=None, model=None, effort=None):
                     error_code=engine_error_code,
                 ) if is_empty else None,
                 error_code=engine_error_code,
+                error_detail=result.get("error_detail"),
                 policy_category=policy_category,
                 policy_session_recovered=policy_retried,
             )
@@ -1754,6 +1906,7 @@ async def stream_headless(text, resume_sid=None, model=None, effort=None):
                     emitted_any=emitted_any, error_code=engine_error_code,
                 ),
                 error_code=engine_error_code, policy_session_recovered=True,
+                error_detail=result.get("error_detail"),
             )
             return
 
@@ -1781,6 +1934,7 @@ async def stream_headless(text, resume_sid=None, model=None, effort=None):
                 visible_events=result.get("visible_events"),
                 empty_reason=engine_error_code,
                 error_code=engine_error_code,
+                error_detail=result.get("error_detail"),
                 policy_category=policy_category,
                 policy_session_recovered=policy_retried,
             )
@@ -1853,6 +2007,12 @@ async def stream_headless(text, resume_sid=None, model=None, effort=None):
                 error_code=engine_error_code,
             ),
             error_code=engine_error_code,
+            # No provider text either: still say what actually happened.
+            error_detail=_sanitize_error_detail(
+                result.get("error_detail"),
+                f"claude CLI returned no output {attempt + 1} time(s) in a row",
+                "saw a synthetic placeholder" if result.get("saw_synthetic") else None,
+            ),
             policy_category=policy_category,
             policy_session_recovered=policy_retried,
         )
