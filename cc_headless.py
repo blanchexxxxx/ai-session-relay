@@ -496,6 +496,39 @@ def write_last_session(sid):
         pass
 
 
+def _repair_transcript_order(sid):
+    """Repair transcript row order right before a resume spawn.
+
+    In turns with a tool round, Claude Code CLI (seen on 2.1.301) sometimes writes the
+    final assistant text row BEFORE the `deferred_tools_record` attachment its
+    `parentUuid` points to.  The next `--resume` then drops that real reply and inserts a
+    `<synthetic>` "No response requested." row, so the model believes it said nothing.
+    `forge.repair_transcript_parent_order` moves the child after its parent (tail window
+    only, no write when nothing is out of order, atomic replace, other lines untouched).
+
+    Called before every resume spawn, inside the per-turn lock, so no claude process holds
+    the session.  Fail-soft: any exception is logged as a WARNING and the unmodified
+    transcript is resumed; this never blocks a turn.  Disable with
+    `CC_TRANSCRIPT_REORDER=0`.  Returns the number of rows moved (0 = untouched)."""
+    if not sid:
+        return 0
+    try:
+        if not forge.transcript_reorder_enabled():
+            return 0
+        path = forge.session_path(sid)
+        if not os.path.exists(path):
+            return 0
+        moved = forge.repair_transcript_parent_order(path)
+    except Exception as exc:  # noqa: BLE001 - resume the unmodified transcript
+        logger.warning("cc transcript reorder failed · resume unmodified · sid=%s · %s: %s",
+                       str(sid)[:8], type(exc).__name__, exc)
+        return 0
+    if moved:
+        logger.info("cc transcript reorder · moved %d row(s) after their parent · sid=%s",
+                    moved, str(sid)[:8])
+    return moved
+
+
 def _archive_forged(path):
     """forge **失败**(ForgeNoProgress · 裁不到位)的源 transcript 归档:改名加
     `.forged-<ts>` 后缀(`os.replace` 原子改名 · 不删 · 可回溯)。失败安全(异常忽略)。
@@ -1800,6 +1833,8 @@ async def stream_headless(text, resume_sid=None, model=None, effort=None):
     while True:
         # ⚠️ resume 用本轮**实际写入**的 sid(spawn 内 system/init 落盘的 actual_sid)·
         # 重试同 sid `--resume`(同一条 user 输入续上文)· 不动 sid 生成/指针/forge 逻辑。
+        # Fix parent-before-child row order before resuming (see `_repair_transcript_order`).
+        _repair_transcript_order(sid)
         args = _build_args(text, sid or None, model, effort)
         result = None
         async for ev in _stream_one_spawn(args, sid, text):

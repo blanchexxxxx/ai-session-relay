@@ -107,6 +107,243 @@ def write_jsonl(events, path):
     return path
 
 
+# ── pre-resume transcript repair: every row must come after its parent ──────
+# Claude Code CLI (seen on 2.1.301) sometimes appends a turn's final assistant
+# text row BEFORE the `attachment` row (`deferred_tools_record`) that its
+# `parentUuid` points to, in turns that had a tool round.  On the next
+# `--resume` the CLI then rebuilds the conversation without that reply, appends
+# a `<synthetic>` "No response requested." assistant row under the same parent
+# and chains the new user message from the placeholder: the model believes it
+# said nothing.  A/B on a copied session: moving the single out-of-order row to
+# directly after its parent makes the next resume see the reply again.
+#
+# The repair is a pure reorder.  It never drops or edits a row; untouched lines
+# are re-emitted byte for byte.  Only the tail window is inspected: the damage
+# is always in the turn that was just written, and an older out-of-order row is
+# already a dead branch that a reorder cannot bring back (forge cleans those,
+# see `drop_resume_placeholders`).  The common case costs one bounded tail read
+# and no write.
+_REORDER_ENV = "CC_TRANSCRIPT_REORDER"       # "0" / "false" / "off" / "no" disables
+_REORDER_TAIL_LINES = 200                    # rows inspected before a resume
+_REORDER_TAIL_CHUNK = 256 * 1024
+_REORDER_TAIL_MAX_BYTES = 8 * 1024 * 1024    # stop widening the window past this
+_REORDER_COPY_CHUNK = 1024 * 1024
+
+
+def transcript_reorder_enabled():
+    """Kill switch for the pre-resume repair (default on)."""
+    return os.environ.get(_REORDER_ENV, "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _parent_order_plan(rows):
+    """Return (order, moved): `order` lists row indices so that a row whose parent
+    appears LATER in `rows` is emitted directly after that parent.  (None, 0) when
+    nothing is out of order.
+
+    Stable: rows that are already fine keep their relative order, and several rows
+    waiting on the same parent keep theirs.  A row only ever waits on a strictly
+    later index, so wait chains always terminate and the walk is linear.  Rows that
+    are not dicts, have no uuid / parentUuid, name themselves as parent, or sit on a
+    parent cycle (no order can satisfy one) are never moved."""
+    first = {}
+    for i, row in enumerate(rows):
+        uid = row.get("uuid") if isinstance(row, dict) else None
+        if isinstance(uid, str) and uid:
+            first.setdefault(uid, i)
+    waiting = {}
+    deferred = set()
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        uid, parent = row.get("uuid"), row.get("parentUuid")
+        if not (isinstance(uid, str) and uid and isinstance(parent, str) and parent):
+            continue
+        if parent == uid:
+            continue
+        j = first.get(parent)
+        if j is not None and j > i and not _parent_chain_reaches(rows, first, j, uid):
+            waiting.setdefault(j, []).append(i)
+            deferred.add(i)
+    if not deferred:
+        return None, 0
+    order = []
+    for i in range(len(rows)):
+        if i in deferred:
+            continue
+        stack = [i]
+        while stack:
+            k = stack.pop()
+            order.append(k)
+            stack.extend(reversed(waiting.get(k, ())))
+    if len(order) != len(rows):          # cannot happen; never emit a lossy plan
+        return None, 0
+    return order, len(deferred)
+
+
+def _parent_chain_reaches(rows, first, start, target):
+    """True when `target` is an ancestor of row `start` (i.e. moving would chase a cycle)."""
+    seen = set()
+    k = start
+    while k is not None and k not in seen:
+        seen.add(k)
+        row = rows[k]
+        parent = row.get("parentUuid") if isinstance(row, dict) else None
+        if not isinstance(parent, str):
+            return False
+        if parent == target:
+            return True
+        k = first.get(parent)
+    return False
+
+
+def repair_parent_order(rows):
+    """Pure: move every row whose `parentUuid` names a row that appears later to
+    directly after that parent.  Returns (rows, moved_count); the input list is
+    returned untouched when nothing is out of order."""
+    order, moved = _parent_order_plan(rows)
+    if not moved:
+        return rows, 0
+    return [rows[i] for i in order], moved
+
+
+def _read_tail_lines(f, size):
+    """Read the last `_REORDER_TAIL_LINES` lines of an open binary file.
+    Returns (offset, lines): `offset` is the byte position (a line boundary) where
+    the window starts and `lines` are the raw byte lines from there to EOF."""
+    pos = size
+    buf = b""
+    while (pos > 0 and buf.count(b"\n") <= _REORDER_TAIL_LINES
+           and len(buf) < _REORDER_TAIL_MAX_BYTES):
+        step = min(_REORDER_TAIL_CHUNK, pos)
+        pos -= step
+        f.seek(pos)
+        buf = f.read(step) + buf
+    if pos > 0:                          # window starts mid-line: drop the partial line
+        cut = buf.find(b"\n")
+        if cut < 0:
+            return size, []
+        pos += cut + 1
+        buf = buf[cut + 1:]
+    parts = buf.split(b"\n")
+    lines = [p + b"\n" for p in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])          # last line without a trailing newline
+    if len(lines) > _REORDER_TAIL_LINES:
+        skip = lines[:-_REORDER_TAIL_LINES]
+        pos += sum(len(s) for s in skip)
+        lines = lines[-_REORDER_TAIL_LINES:]
+    return pos, lines
+
+
+def _loads_row(raw):
+    try:
+        row = json.loads(raw)
+    except ValueError:                   # malformed / non-UTF-8 line: keep it in place
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def repair_transcript_parent_order(path):
+    """Reorder the tail of a transcript file so every row follows its parent.
+    Returns the number of rows moved (0 = file left untouched, not rewritten).
+
+    Cheap detection first (bounded tail read, no write).  When something is out of
+    order: the head is copied byte for byte, the tail lines are re-emitted in the
+    repaired order (original bytes, no JSON re-serialisation), and the result
+    replaces the file atomically (tmp file in the same directory + `os.replace`,
+    mode preserved).  If the file changed while the copy was built, the repair is
+    abandoned.  Raises on I/O errors: callers treat any exception as "skip"."""
+    tmp = path + ".reorder.tmp"          # not `*.jsonl`: never listed as a session
+    with open(path, "rb") as f:
+        st = os.fstat(f.fileno())
+        offset, lines = _read_tail_lines(f, st.st_size)
+        order, moved = _parent_order_plan([_loads_row(raw) for raw in lines])
+        if not moved:
+            return 0
+        try:
+            with open(tmp, "wb") as out:
+                f.seek(0)
+                left = offset
+                while left > 0:
+                    chunk = f.read(min(_REORDER_COPY_CHUNK, left))
+                    if not chunk:
+                        raise OSError("transcript shrank while repairing")
+                    out.write(chunk)
+                    left -= len(chunk)
+                for i in order:
+                    raw = lines[i]
+                    out.write(raw if raw.endswith(b"\n") else raw + b"\n")
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.chmod(tmp, st.st_mode & 0o7777)
+            except OSError:
+                pass
+            now = os.stat(path)
+            if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+                moved = 0                # someone appended meanwhile: leave it alone
+        except BaseException:
+            _remove_quietly(tmp)
+            raise
+    if not moved:
+        _remove_quietly(tmp)
+        return 0
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+    return moved
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# ── forge hygiene: drop the CLI's resume placeholder ───────────────────────
+_RESUME_PLACEHOLDER_TEXT = "no response requested"
+
+
+def is_resume_placeholder(e):
+    """True only for the CLI's own resume filler: an assistant row with model
+    `<synthetic>` whose whole content is the text "No response requested.".
+    Other `<synthetic>` rows (API error / rate limit / auth / policy refusal)
+    carry meaning for triage and are never matched."""
+    if not isinstance(e, dict) or e.get("type") != "assistant":
+        return False
+    msg = e.get("message")
+    if not isinstance(msg, dict) or msg.get("model") != "<synthetic>":
+        return False
+    if e.get("isApiErrorMessage") or e.get("error") or e.get("apiErrorStatus"):
+        return False
+    content = msg.get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list) and content:
+        chunks = []
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "text":
+                return False
+            chunks.append(str(block.get("text") or ""))
+        text = "".join(chunks)
+    else:
+        return False
+    return text.strip().rstrip(".").strip().casefold() == _RESUME_PLACEHOLDER_TEXT
+
+
+def drop_resume_placeholders(events):
+    """Drop pure resume placeholders from a forge input.  Forge re-links the kept
+    rows as one linear chain in file order (`rewrite_session_chain`), so a real
+    reply that sat on a dead branch is back in the conversation and removing the
+    filler cannot break the chain.  Returns the input list when nothing matches."""
+    kept = [e for e in events if not is_resume_placeholder(e)]
+    return events if len(kept) == len(events) else kept
+
+
 # ── 非对话载荷压缩(把 base64 图 / hook 注入简报踢出 forge 预算)─────────────
 # 2026-06-23 修(self-hostedagent transcript 被「非对话载荷」撑爆 → forge 触发太频 → 重启风暴):
 #   ① base64 内联图 —— `{"type":"image","source":{"type":"base64","data":"<巨>"}}` 块。
@@ -731,6 +968,10 @@ def forge_events(keepable, new_sid, out_dir, retain_tokens=60000, min_tool_round
     边界没裁到位(拉链 / 病态密集 tool round)→ `_hard_cut` 从尾强切 + 整对剔除孤儿 tool 对
     兜底。强切后仍超 → raise ForgeNoProgress(根本不写文件,不留孤儿给 guardian 反复重试)。
     返回 (new_path, stats)。"""
+    # The CLI's resume placeholder (`<synthetic>` "No response requested.") is not
+    # carried into the new session.  The chain is re-linked linearly in file order, so
+    # a real reply that sat on a dead branch is already back in the conversation.
+    keepable = drop_resume_placeholders(keepable)
     if keep_rounds and int(keep_rounds) > 0:
         cut = find_round_boundary(keepable, keep_rounds, retain_tokens)
     else:

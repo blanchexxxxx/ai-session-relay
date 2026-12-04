@@ -84,6 +84,7 @@ No environment variables are required. Optional variables:
 | `AI_RELAY_HOST` / `AI_RELAY_PORT` | `127.0.0.1` / `8900` |
 | `AI_RELAY_HISTORY_MESSAGES` | `60` |
 | `AI_RELAY_HANDOFF_CHARS` | `24000` |
+| `CC_TRANSCRIPT_REORDER` | on; `0` disables the pre-resume transcript row-order repair |
 | `CODEX_MODEL` | Codex CLI default |
 | `CODEX_TURN_TIMEOUT` | `600` seconds |
 | `CODEX_RESUME_TIMEOUT` | `15` seconds |
