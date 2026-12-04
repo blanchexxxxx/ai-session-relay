@@ -447,6 +447,40 @@ def _tool_label(item: dict) -> str:
     return t
 
 
+_TURN_FAILURE_DETAIL_MAX = 600
+
+
+def _turn_failure_detail(params: Optional[dict]) -> str:
+    """Pull the provider's own failure message out of a ``turn/failed`` notification.
+
+    The stable ``error`` code (``turn_failed``) says *that* the turn failed; this
+    carries *why* (quota, auth, model, sandbox...) so the consumer can show the real
+    reason instead of a generic engine fault.  Shapes differ between app-server
+    versions, so look in the usual places and keep whatever text is there.  The
+    consumer is responsible for redacting before display; this only bounds length.
+    Never raises: an unreadable payload yields ``""``.
+    """
+    try:
+        params = params if isinstance(params, dict) else {}
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+        pieces: list[str] = []
+        for source in (params.get("error"), turn.get("error"), params.get("reason"),
+                       params.get("message"), turn.get("status")):
+            if isinstance(source, dict):
+                for key in ("message", "codexErrorInfo", "additionalDetails", "code", "type"):
+                    value = source.get(key)
+                    if isinstance(value, (dict, list)):
+                        value = json.dumps(value, ensure_ascii=False)
+                    if value not in (None, ""):
+                        pieces.append(str(value).strip())
+            elif isinstance(source, str) and source.strip():
+                pieces.append(source.strip())
+        unique = [piece for index, piece in enumerate(pieces) if piece not in pieces[:index]]
+        return " · ".join(unique)[:_TURN_FAILURE_DETAIL_MAX]
+    except Exception:  # noqa: BLE001 - diagnostics must never break turn completion
+        return ""
+
+
 def _map_usage(tu: Optional[dict]) -> dict:
     """直译 app-server ``thread/tokenUsage/updated.tokenUsage`` 的 Codex 语义。
 
@@ -1129,7 +1163,8 @@ class CodexAppServer:
                                "usage_source": "codex",
                                "codex_turn_tokens": usage["total_tokens"],
                                "codex_turn_usage": usage, "model": self._served_model,
-                               "rate_limited": self._rate_limited, "error": "turn_failed"}
+                               "rate_limited": self._rate_limited, "error": "turn_failed",
+                               "error_detail": _turn_failure_detail(p)}
                         return
                     elif m == "turn/completed":
                         phase = _TurnPhase.COMPLETED
