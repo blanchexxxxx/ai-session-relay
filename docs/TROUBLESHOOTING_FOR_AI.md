@@ -57,6 +57,20 @@
 - 当前实现检测 unknown/rejected flag，关闭该 flag 后静默重试一次；删除这条自愈会把 CLI flag 变更伪装成“额度用完/整轮没出声”。
 - reasoning summary 是可选显示通道；不能影响正文成功路径。
 
+### AI thinks it said nothing / "No response requested." after tool turns
+
+- 症状：assistant 明明回复了（客户端收到、调用方也落库了），下一轮却认定自己上一条没出声，或者说自己只输出了 `No response requested.`。
+- 原因（Claude Code CLI 2.1.301 实测，是 CLI 行为，不是 relay 的 bug）：带工具回合的 turn 收口时，CLI 偶发把最后那条 assistant 正文行（`stop_reason=end_turn`，只有 text）写在它 `parentUuid` 指向的 `attachment` 行（`attachment.type == "deferred_tools_record"`）**之前** —— 子行比父行先出现在 JSONL 里。下一次 `--resume` 重建对话时这条真回复被丢掉，CLI 在同一个父行下补一条 `message.model == "<synthetic>"`、正文 `No response requested.` 的 assistant 行，新 user 消息接在占位后面。模型看到的上一条输出只剩占位。
+- 验证：同一段 transcript 原样 resume → 模型答「我只发了 No response requested.」；只把那一行挪到父行之后再 resume → 模型能正确复述自己的回复。
+- 修法：
+  - `forge.repair_transcript_parent_order(path)` 在**每次 resume spawn 之前**运行（`cc_headless._repair_transcript_order`）。只检查尾部窗口，没有乱序就不写盘；有乱序时把子行挪到父行之后，其余行逐字节原样输出（不重新序列化 JSON），临时文件 + `os.replace` 原子替换，损坏行原位保留；构建副本期间文件被追写则放弃。
+  - 必须 fail-soft：修复抛任何异常只记 WARNING，照常用未修改的 transcript resume，绝不能拦一轮。`CC_TRANSCRIPT_REORDER=0` 关闭。
+  - 只能在没有 claude 进程持有该 session 时改写（relay 的 turn lock 内、spawn 之前）。不要挪到 turn 结束后做：CLI 在 result 之后仍可能在收尾写盘。
+  - 已经被污染的旧位置（占位已写入、后续对话已接在占位后）靠重排救不回来，由 Forge 清：`forge_events` 入口的 `drop_resume_placeholders` 剔掉**纯**占位，`rewrite_session_chain` 按文件序线性重连，被挤成死分支的真回复自然回到主链。
+  - `is_resume_placeholder` 必须保持窄：只认 `<synthetic>` + 正文恰为 `No response requested.` + 无 `error` / `isApiErrorMessage` / `apiErrorStatus`。额度、认证、策略拒绝类 `<synthetic>` 行是故障分诊信号，不能删。
+- 诊断：扫 transcript，找「assistant 行的 `parentUuid` 所指行的行号 > 自己的行号」；以及「`<synthetic>` 的 `No response requested.` 行，在同一个 parent 下还有一条非 synthetic 的 assistant 兄弟行」。前者是待修的尾巴，后者是已经发生过的丢回复。
+- CLI 升级后要复查这条：行序问题若被上游修掉，修复函数会自然变成零动作；若 CLI 改了重建规则，先重新做上面的 A/B 再动代码。
+
 ### Forge 必须在干净 round 边界裁
 
 - 不允许从任意 JSONL index 切。必须保留完整 user → assistant/tool chain，且保持 `tool_use` / `tool_result` 配对。
